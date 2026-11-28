@@ -54,6 +54,15 @@ internal sealed class WebProgressServer : IDisposable
     /// <summary>Returns values the rule editor can offer (sellers, additional-info keys and values).</summary>
     public Func<Task<object>>? OnLoadDescValues { get; set; }
 
+    /// <summary>Starts the background fetch of missing invoice XMLs so rule-based descriptions can be filled in.</summary>
+    public Func<Task>? OnFillDescriptions { get; set; }
+
+    /// <summary>Current description of every loaded invoice (no KSeF requests).</summary>
+    public Func<Task<object>>? OnDescriptionsSnapshot { get; set; }
+
+    /// <summary>Sets or clears (empty text) the manual description of one invoice; receives JSON, returns the effective description.</summary>
+    public Func<string, Task<object>>? OnSetInvoiceDescription { get; set; }
+
     /// <summary>Persists the description rules (receives JSON array of rules).</summary>
     public Func<string, Task>? OnSaveDescRules { get; set; }
 
@@ -534,6 +543,41 @@ internal sealed class WebProgressServer : IDisposable
                 return JsonSerializer.Serialize(rules);
             }).ConfigureAwait(false);
         }
+        else if (path == "/descriptions" && method == "GET")
+        {
+            await HandleAction(ctx, ct, async () =>
+            {
+                object rows = OnDescriptionsSnapshot == null ? Array.Empty<object>() : await OnDescriptionsSnapshot().ConfigureAwait(false);
+                return JsonSerializer.Serialize(rows);
+            }).ConfigureAwait(false);
+        }
+        else if (path == "/descriptions/fill" && method == "POST")
+        {
+            await HandleAction(ctx, ct, async () =>
+            {
+                if (OnFillDescriptions != null)
+                {
+                    await OnFillDescriptions().ConfigureAwait(false);
+                }
+
+                return JsonSerializer.Serialize(new { ok = true });
+            }).ConfigureAwait(false);
+        }
+        else if (path == "/invoice-description" && method == "POST")
+        {
+            await HandleAction(ctx, ct, async () =>
+            {
+                using StreamReader bodyReader = new(ctx.Request.InputStream, ctx.Request.ContentEncoding);
+                string body = await bodyReader.ReadToEndAsync(ct).ConfigureAwait(false);
+                if (OnSetInvoiceDescription == null)
+                {
+                    throw new InvalidOperationException("Descriptions not configured");
+                }
+
+                object result = await OnSetInvoiceDescription(body).ConfigureAwait(false);
+                return JsonSerializer.Serialize(result);
+            }).ConfigureAwait(false);
+        }
         else if (path == "/desc-values" && method == "GET")
         {
             await HandleAction(ctx, ct, async () =>
@@ -996,6 +1040,12 @@ button:disabled{opacity:.4;cursor:default}
 .btn-config:hover:not(:disabled){background:#311b92}
 .btn-about{background:#00695c;color:#fff}
 .btn-about:hover:not(:disabled){background:#004d40}
+td.col-desc{cursor:pointer;min-width:9rem}
+td.col-desc:hover{background:rgba(0,121,107,.08)}
+td.col-desc.manual{font-weight:600}
+td.col-desc input{width:100%;box-sizing:border-box;font:inherit;padding:.1rem .3rem}
+.desc-empty{color:#bbb}
+.desc-pending{color:#999}
 .cfg-modal{width:600px;max-height:85vh}
 .cfg-profile-card{border:1px solid #ddd;border-radius:8px;padding:.8rem 1rem;margin-bottom:.8rem;position:relative}
 .cfg-profile-card .cfg-card-title{font-weight:600;font-size:.9rem;margin-bottom:.6rem;display:flex;align-items:center;gap:.5rem}
@@ -1548,6 +1598,7 @@ body.dark .pref-label{color:#aaa}
   <button class="btn-sm btn-outline" onclick="selectMissing()">Zaznacz brakujące</button>
   <span class="sel-count" id="selCount"></span>
 </div>
+<datalist id="descLabelList"></datalist>
 <div id="tableWrap"></div>
 <div class="toolbar" id="downloadBar" style="display:none">
   <button class="btn-success" id="btnDownloadSel" onclick="doDownload(true)">Zapisz zaznaczone</button>
@@ -1712,6 +1763,8 @@ async function loadCachedInvoices() {
     downloadBar.style.display = total > 0 ? 'flex' : 'none';
     checkExisting();
     setStatus('Zaladowano ' + total + ' faktur z pamięci podręcznej.', 'idle');
+    rebuildDescLabelList();
+    startDescriptionFill();
   } catch (e) { /* silent */ }
 }
 
@@ -1778,7 +1831,7 @@ let pendingPrefsLoad = loadPrefs();
 // Fill the table from the server's cached list on every page load (the server restores it from the
 // local database at startup); without this a refreshed page showed an empty list until "Szukaj".
 // Runs after prefs so the stored filter values are not overwritten by a late prefs response.
-pendingPrefsLoad.then(() => loadCachedInvoices());
+pendingPrefsLoad.then(() => { loadDescRuleLabels(); return loadCachedInvoices(); });
 
 function applySetupMode(required) {
   const banner = $('setupBanner');
@@ -2490,6 +2543,7 @@ function renderTable() {
   const cols = [
     {key:'ksefNumber', label:'Numer KSeF'},
     {key:'invoiceNumber', label:'Numer faktury'},
+    {key:'description', label:'Opis'},
     {key:'issueDate', label:'Data wystawienia'},
     {key:'sellerName', label:'Sprzedawca'},
     {key:'buyerName', label:'Nabywca'},
@@ -2543,6 +2597,7 @@ function renderTable() {
     html += '<td>' + badges + '</td>';
     html += '<td class="col-ksef" title="' + (inv.ksefNumber||'') + '">' + (inv.ksefNumber||'') + '</td>';
     html += '<td>' + (inv.invoiceNumber||'') + '</td>';
+    html += '<td class="col-desc' + (inv.descriptionManual ? ' manual' : '') + '" data-ksef="' + escHtml(inv.ksefNumber||'').replace(/"/g, '&quot;') + '" onclick="editDescription(this)" title="Kliknij, aby wpisać opis ręcznie">' + descCellHtml(inv) + '</td>';
     html += '<td>' + date + '</td>';
     html += '<td class="col-name" title="NIP: ' + (inv.sellerNip||'') + '">' + (inv.sellerName||'') + '</td>';
     html += '<td class="col-name">' + (inv.buyerName||'') + '</td>';
@@ -2669,6 +2724,19 @@ function connectSSE() {
         break;
       }
       case 'pdf_done': { markDone(d.current); break; }
+      case 'desc_row': { applyDescription(d); rebuildDescLabelList(); break; }
+      case 'desc_fill_progress': {
+        setStatus('Uzupełnianie opisów: ' + d.current + ' / ' + d.total + ' faktur (limity KSeF mogą to spowolnić)...', 'info');
+        break;
+      }
+      case 'desc_fill_done': {
+        if (d.failed > 0) {
+          setStatus('Opisy: nie udało się pobrać ' + d.failed + ' z ' + d.total + ' faktur (np. limit KSeF). Pozostałe uzupełnione.', 'error');
+        } else {
+          setStatus('Opisy uzupełnione (' + d.total + ').', 'done');
+        }
+        break;
+      }
       case 'desc_progress': {
         const pct = d.total > 0 ? Math.round(d.current * 100 / d.total) : 0;
         bar.style.width = pct + '%'; bar.textContent = pct + '%';
@@ -2889,6 +2957,113 @@ async function doDescList() {
 let descValues = { sellers: [], fields: {} };
 let descRowSeq = 0;
 
+// ── "Opis" column of the main table ─────────────────────────────────────────
+let descRuleLabels = [];
+
+function descCellHtml(inv) {
+  const pend = inv.descriptionPending ? ' <span class="desc-pending" title="Pobieranie faktury, aby ustalić opis">…</span>' : '';
+  if (inv.description) { return escHtml(inv.description) + pend; }
+  if (inv.descriptionPending) { return '<span class="desc-pending" title="Pobieranie faktury, aby ustalić opis">…</span>'; }
+  return '<span class="desc-empty">—</span>';
+}
+
+function findDescCell(ksef) {
+  return [...document.querySelectorAll('td.col-desc')].find(td => td.dataset.ksef === ksef) || null;
+}
+
+function refreshDescCell(inv) {
+  const td = findDescCell(inv.ksefNumber);
+  if (!td) { return; }
+  td.className = 'col-desc' + (inv.descriptionManual ? ' manual' : '');
+  td.innerHTML = descCellHtml(inv);
+}
+
+// Suggestions for the description box: labels used by rules plus everything already shown.
+function rebuildDescLabelList() {
+  const set = new Set(descRuleLabels);
+  for (const i of invoices) { if (i.description) { set.add(i.description); } }
+  $('descLabelList').replaceChildren(...[...set].sort((a, b) => a.localeCompare(b)).map(v => {
+    const o = document.createElement('option'); o.value = v; return o;
+  }));
+}
+
+async function loadDescRuleLabels() {
+  try {
+    const res = await fetch('/desc-rules');
+    if (!res.ok) { return; }
+    const rules = await res.json();
+    descRuleLabels = [...new Set((rules || []).filter(r => !r.ignore).map(r => (r.label || '').trim()).filter(Boolean))];
+    rebuildDescLabelList();
+  } catch { /* suggestions are optional */ }
+}
+
+function applyDescription(row) {
+  const inv = invoices.find(i => i.ksefNumber === row.ksefNumber);
+  if (!inv) { return; }
+  inv.description = row.description || '';
+  inv.descriptionManual = !!row.manual;
+  inv.descriptionPending = !!row.pending;
+  refreshDescCell(inv);
+}
+
+async function saveInvoiceDescription(inv, text) {
+  try {
+    const res = await fetch('/invoice-description', { method:'POST', headers:{'Content-Type':'application/json'}, body: JSON.stringify({ ksefNumber: inv.ksefNumber, description: text }) });
+    if (!res.ok) { let msg = 'HTTP ' + res.status; try { const e = await res.json(); msg = e.error || msg; } catch {} throw new Error(msg); }
+    applyDescription(await res.json());
+    rebuildDescLabelList();
+  } catch (err) {
+    setStatus('Nie udało się zapisać opisu: ' + err.message, 'error');
+    refreshDescCell(inv);
+  }
+}
+
+function editDescription(td) {
+  if (td.querySelector('input')) { return; }
+  const inv = invoices.find(i => i.ksefNumber === td.dataset.ksef);
+  if (!inv) { return; }
+  const inp = document.createElement('input');
+  inp.type = 'text'; inp.maxLength = 200; inp.value = inv.description || '';
+  inp.setAttribute('list', 'descLabelList');
+  inp.placeholder = 'opis (pusty = wg reguł)';
+  td.replaceChildren(inp);
+  inp.focus(); inp.select();
+  let finished = false;
+  const finish = (save) => {
+    if (finished) { return; }
+    finished = true;
+    const text = inp.value.trim();
+    // Unchanged text keeps the current source (a rule-based description is not turned into a manual one).
+    if (save && text !== (inv.description || '')) { saveInvoiceDescription(inv, text); }
+    else { refreshDescCell(inv); }
+  };
+  inp.addEventListener('keydown', (e) => {
+    if (e.key === 'Enter') { e.preventDefault(); finish(true); }
+    else if (e.key === 'Escape') { finish(false); }
+  });
+  inp.addEventListener('change', () => finish(true));
+  inp.addEventListener('blur', () => finish(true));
+}
+
+// Fetch missing invoice XMLs in the background so rule-based descriptions can be filled in.
+function startDescriptionFill() {
+  if (!invoices.length) { return; }
+  if (!es || es.readyState === 2) { connectSSE(); }
+  fetch('/descriptions/fill', { method: 'POST' }).catch(() => {});
+}
+
+// Re-read every description from the server (after the rules changed), then fill the gaps.
+async function refreshDescriptions() {
+  try {
+    const res = await fetch('/descriptions');
+    if (!res.ok) { return; }
+    const rows = await res.json();
+    for (const row of rows) { applyDescription(row); }
+    rebuildDescLabelList();
+  } catch { /* keep what is shown */ }
+  startDescriptionFill();
+}
+
 // Options for the "Wartość" box, depending on what the "Pole" box says.
 function descValueOptions(field) {
   const f = (field || '').trim().toLowerCase();
@@ -2993,6 +3168,8 @@ async function saveDescRules() {
     if (!res.ok) { throw new Error('HTTP ' + res.status); }
     closeDescRules();
     setStatus('Zapisano reguły opisów (' + rules.length + ').', 'done');
+    loadDescRuleLabels();
+    refreshDescriptions();
   } catch (err) {
     $('descRulesErr').textContent = 'Błąd zapisu: ' + err.message;
   }
@@ -3044,6 +3221,8 @@ async function doSearch() {
     searchRunning = false;
     searchRunning = false; btnSearch.disabled = false; btnDownload.disabled = total === 0; btnDownloadSel.disabled = true; btnBrowserDownload.disabled = total === 0;
     checkExisting();
+    rebuildDescLabelList();
+    startDescriptionFill();
     // Capture params for cyclic refresh; re-baseline known set on every manual search
     lastSearchParams = { subjectType: $('subjectType').value, fromDate: $('fromDate').value, toDate: $('toDate').value, dateType: $('dateType').value };
     knownInvoiceKsefNumbers = new Set(invoices.map(i => i.ksefNumber));

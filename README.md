@@ -264,6 +264,12 @@ Faktura bez pasującej reguły dostaje pusty opis (`- numer - `), więc od razu 
 - Reguły po sprzedawcy i po opisie nie wymagają pobierania XML. Tylko reguły po „Dodatkowych informacjach” pobierają XML-e faktur (z ponawianiem przy limitach KSeF). Postęp jest widoczny na pasku i na przycisku.
 - Jeśli nie uda się pobrać którejś faktury, operacja kończy się błędem zamiast cichego pustego opisu. Pobrane XML-e zostają w cache, więc ponowienie pobiera tylko resztę.
 
+**Kolumna „Opis” w głównej tabeli.** Każda faktura na liście ma kolumnę **Opis**, wypełnianą automatycznie według reguł:
+
+- Opisy z reguł po sprzedawcy pojawiają się od razu. Dla reguł po „Dodatkowych informacjach” aplikacja po każdym wyszukiwaniu (i po wczytaniu listy z cache) sama pobiera w tle brakujące XML-e faktur — z ponawianiem przy limitach KSeF i postępem w pasku statusu; do czasu pobrania w komórce widać `…`.
+- Kliknięcie komórki pozwala wpisać opis **ręcznie** (z podpowiedziami: etykiety z reguł i opisy już użyte w tabeli). Enter lub opuszczenie pola zapisuje; pusty tekst usuwa ręczny opis i wraca do opisu z reguł. Ręczny opis jest wyróżniony pogrubieniem, zapisuje się per faktura (w `gui-prefs.json`) i ma pierwszeństwo przed regułami — także na liście „Lista opisów”.
+- Zmiana reguł od razu przelicza opisy w tabeli. Reguły „Ignoruj” dotyczą tylko listy, nie tabeli.
+
 **Inne zmiany w forku:** po odświeżeniu strony lista faktur jest od razu wczytywana z lokalnego cache (wcześniej tabela była pusta aż do kliknięcia „Szukaj”).
 
 ### 📈 Wykres przychodów / kosztów
@@ -741,6 +747,12 @@ An invoice with no matching rule gets an empty description (`- number - `), so u
 
 - Seller and description rules need no XML downloads. Only rules on additional info fetch the invoice XMLs (retrying on KSeF rate limits). Progress shows on the bar and on the button.
 - If an invoice cannot be fetched the run fails with an error instead of silently leaving its description empty. Fetched XMLs stay cached, so a retry only downloads the rest.
+
+**"Opis" column in the main table.** Every invoice in the list has a **Opis** column filled in automatically from the rules:
+
+- Descriptions from seller rules appear immediately. For rules on additional info the app fetches the missing invoice XMLs in the background after every search (and after loading the list from cache) — retrying on KSeF rate limits, with progress in the status bar; until fetched the cell shows `…`.
+- Clicking a cell lets you type a description **manually** (with suggestions: rule labels and descriptions already used in the table). Enter or leaving the field saves; empty text removes the manual description and falls back to the rules. A manual description is shown in bold, is stored per invoice (in `gui-prefs.json`) and takes precedence over rules — also in the "Lista opisów" list.
+- Changing the rules recalculates the table's descriptions right away. "Ignoruj" (ignore) rules only affect the list, not the table.
 
 **Other fork changes:** after a page refresh the invoice list is loaded from the local cache right away (previously the table stayed empty until "Szukaj").
 
