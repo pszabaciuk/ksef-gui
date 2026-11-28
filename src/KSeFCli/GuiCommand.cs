@@ -90,7 +90,8 @@ public class GuiCommand : IWithConfigCommand
         string? SmtpFrom = null,
         bool? ShowIncomeChart = null,
         Dictionary<string, ProfilePrefs>? ProfilePrefs = null,
-        List<DescriptionRule>? DescriptionRules = null);
+        List<DescriptionRule>? DescriptionRules = null,
+        Dictionary<string, string>? InvoiceDescriptions = null);
 
     private record ProfileEditorData(
         string Name,
@@ -513,6 +514,13 @@ public class GuiCommand : IWithConfigCommand
             return Task.FromResult<object>(rules);
         };
         server.OnLoadDescValues = () => Task.FromResult<object>(CollectDescValues());
+        server.OnFillDescriptions = () =>
+        {
+            StartDescriptionFill();
+            return Task.CompletedTask;
+        };
+        server.OnDescriptionsSnapshot = () => Task.FromResult(DescriptionsSnapshot());
+        server.OnSetInvoiceDescription = (json) => Task.FromResult(SetInvoiceDescription(json));
         server.OnSaveDescRules = (json) =>
         {
             List<DescriptionRule> parsed = JsonSerializer.Deserialize<List<DescriptionRule>>(
@@ -576,7 +584,8 @@ public class GuiCommand : IWithConfigCommand
                 // so this prevents webhook URLs from being wiped on every prefs save.
                 ProfilePrefs: existingPrefs.ProfilePrefs,
                 // Description rules have their own endpoint; keep them across prefs saves.
-                DescriptionRules: existingPrefs.DescriptionRules);
+                DescriptionRules: existingPrefs.DescriptionRules,
+                InvoiceDescriptions: existingPrefs.InvoiceDescriptions);
             SavePrefs(newPrefs);
             Log.LogInformation($"[prefs] Saved — autoRefresh={newPrefs.AutoRefreshMinutes ?? 0}min, darkMode={newPrefs.DarkMode ?? false}, smtpHost={newPrefs.SmtpHost ?? "(none)"}");
             Log.ConfigureLogging(Verbose, Quiet, jsonConsoleLog);
@@ -592,6 +601,7 @@ public class GuiCommand : IWithConfigCommand
                     _scope?.Dispose();
                     _scope = switchedScope;
                     _ksefClient = switchedClient;
+                    CancelDescriptionFill();
                     _cachedInvoices = null; // clear only after successful switch
                     _lastSearchParams = null;
                     string switchedNip = _allProfiles.TryGetValue(ActiveProfile, out string? switchedNipVal) ? switchedNipVal : "?";
@@ -1148,6 +1158,7 @@ public class GuiCommand : IWithConfigCommand
         Log.LogInformation(isCyclic
             ? $"[ksef-api] cyclic-search done — {allInvoices.Count} invoices{(wasTruncated ? " (TRUNCATED — KSeF 10K limit)" : "")}"
             : $"[ksef-api] search done — {allInvoices.Count} invoices{(wasTruncated ? " (TRUNCATED — KSeF 10K limit)" : "")}");
+        CancelDescriptionFill();
         _cachedInvoices = allInvoices;
         // Cyclic searches keep the last manual params intact — only the invoice list is refreshed.
         if (!isCyclic)
@@ -1969,22 +1980,238 @@ public class GuiCommand : IWithConfigCommand
         }
     }
 
-    private static object MapInvoicesToJson(List<InvoiceSummary> invoices, IVerificationLinkService? linkSvc = null) =>
-        invoices.Select(i => new
+    private object MapInvoicesToJson(List<InvoiceSummary> invoices, IVerificationLinkService? linkSvc = null)
+    {
+        DescContext ctx = BuildDescContext();
+        return invoices.Select(i =>
         {
-            ksefNumber = i.KsefNumber,
-            invoiceNumber = i.InvoiceNumber,
-            issueDate = i.IssueDate.ToString("o"),
-            sellerName = i.Seller?.Name,
-            sellerNip = i.Seller?.Nip,
-            buyerName = i.Buyer?.Name,
-            grossAmount = i.GrossAmount,
-            netAmount = i.NetAmount,
-            vatAmount = i.VatAmount,
-            currency = i.Currency,
-            invoiceHash = i.InvoiceHash,
-            ksefVerificationUrl = TryBuildVerificationUrl(linkSvc, i.Seller?.Nip, i.IssueDate, i.InvoiceHash),
+            (string description, bool manual, bool pending) = DescribeInvoice(i, ctx);
+            return new
+            {
+                ksefNumber = i.KsefNumber,
+                invoiceNumber = i.InvoiceNumber,
+                issueDate = i.IssueDate.ToString("o"),
+                sellerName = i.Seller?.Name,
+                sellerNip = i.Seller?.Nip,
+                buyerName = i.Buyer?.Name,
+                grossAmount = i.GrossAmount,
+                netAmount = i.NetAmount,
+                vatAmount = i.VatAmount,
+                currency = i.Currency,
+                invoiceHash = i.InvoiceHash,
+                ksefVerificationUrl = TryBuildVerificationUrl(linkSvc, i.Seller?.Nip, i.IssueDate, i.InvoiceHash),
+                description,
+                descriptionManual = manual,
+                descriptionPending = pending,
+            };
         }).ToArray();
+    }
+
+    // ── Description column (main table) ──────────────────────────────────────
+
+    /// <summary>Snapshot of what is needed to describe invoices: label rules (ignore rules do not
+    /// apply to the table), manual per-invoice overrides, and whether any rule needs invoice XML.</summary>
+    private sealed record DescContext(
+        List<DescriptionRule> Rules, Dictionary<string, string> Manual, bool NeedsXml, string ProfileKey);
+
+    private DescContext BuildDescContext()
+    {
+        GuiPrefs prefs = LoadPrefs();
+        List<DescriptionRule> rules = (prefs.DescriptionRules ?? []).Where(r => !r.Ignore).ToList();
+        string profileKey = "";
+        try { profileKey = GetProfileCacheKey(); }
+        catch (Exception ex) { Log.LogDebug($"[desc] no profile cache key: {ex.Message}"); }
+        return new DescContext(
+            rules,
+            new Dictionary<string, string>(prefs.InvoiceDescriptions ?? [], StringComparer.Ordinal),
+            DescriptionRules.NeedsXml(rules),
+            profileKey);
+    }
+
+    /// <summary>
+    /// Description of one invoice without any KSeF request: a manual override wins, otherwise the
+    /// label from the rules, using the invoice XML only when it is already in the local cache.
+    /// <c>Pending</c> means a rule needs the XML and it has not been fetched yet.
+    /// </summary>
+    private (string Description, bool Manual, bool Pending) DescribeInvoice(InvoiceSummary inv, DescContext ctx)
+    {
+        if (ctx.Manual.TryGetValue(inv.KsefNumber, out string? manual) && !string.IsNullOrWhiteSpace(manual))
+        {
+            return (manual.Trim(), true, false);
+        }
+
+        if (ctx.Rules.Count == 0)
+        {
+            return ("", false, false);
+        }
+
+        IReadOnlyList<(string Klucz, string Wartosc)> additional = [];
+        bool pending = false;
+        if (ctx.NeedsXml)
+        {
+            string? xml = ctx.ProfileKey.Length == 0 ? null : _invoiceCache.TryGetXml(ctx.ProfileKey, inv.KsefNumber);
+            if (xml == null)
+            {
+                pending = true;
+            }
+            else
+            {
+                try { additional = KSeFInvoiceParser.Parse(xml).DodatkowyOpis; }
+                catch (Exception ex) when (ex is not OperationCanceledException)
+                {
+                    Log.LogDebug($"[desc] unparsable cached XML {inv.KsefNumber}: {ex.Message}");
+                }
+            }
+        }
+
+        string label = DescriptionRules.Evaluate(inv.Seller?.Name, additional, ctx.Rules).Label;
+        return (label, false, pending);
+    }
+
+    private readonly object _descFillLock = new();
+    private CancellationTokenSource? _descFillCts;
+
+    private void CancelDescriptionFill()
+    {
+        CancellationTokenSource? cts;
+        lock (_descFillLock) { cts = _descFillCts; _descFillCts = null; }
+        cts?.Cancel();
+    }
+
+    /// <summary>Starts (replacing any running pass) the background fetch of missing XMLs for the
+    /// loaded list; results stream to the browser as <c>desc_row</c> events.</summary>
+    private void StartDescriptionFill()
+    {
+        List<InvoiceSummary> snapshot = _cachedInvoices?.ToList() ?? [];
+        CancellationTokenSource cts = new();
+        CancellationTokenSource? previous;
+        lock (_descFillLock) { previous = _descFillCts; _descFillCts = cts; }
+        previous?.Cancel();
+        _ = Task.Run(() => FillDescriptionsAsync(snapshot, cts));
+    }
+
+    private async Task FillDescriptionsAsync(List<InvoiceSummary> snapshot, CancellationTokenSource cts)
+    {
+        CancellationToken ct = cts.Token;
+        int failed = 0;
+        int total = 0;
+        try
+        {
+            DescContext ctx = BuildDescContext();
+            List<InvoiceSummary> pending = ctx.Rules.Count == 0 || !ctx.NeedsXml
+                ? []
+                : snapshot.Where(i => !ctx.Manual.ContainsKey(i.KsefNumber)
+                                      && _invoiceCache.TryGetXml(ctx.ProfileKey, i.KsefNumber) == null).ToList();
+            total = pending.Count;
+            if (total == 0)
+            {
+                return;
+            }
+
+            Log.LogInformation($"[desc-fill] fetching {total} missing XML(s) for descriptions");
+            int done = 0;
+            int consecutiveFailures = 0;
+            foreach (InvoiceSummary inv in pending)
+            {
+                ct.ThrowIfCancellationRequested();
+                try
+                {
+                    await GetOrCacheInvoiceXmlAsync(inv.KsefNumber, ct).ConfigureAwait(false);
+                    (string description, bool manual, bool stillPending) = DescribeInvoice(inv, ctx);
+                    consecutiveFailures = 0;
+                    if (_server != null)
+                    {
+                        await _server.SendEventAsync("desc_row", new { ksefNumber = inv.KsefNumber, description, manual, pending = stillPending }).ConfigureAwait(false);
+                    }
+                }
+                catch (OperationCanceledException)
+                {
+                    throw;
+                }
+                catch (Exception ex)
+                {
+                    failed++;
+                    consecutiveFailures++;
+                    Log.LogWarning($"[desc-fill] {inv.KsefNumber}: {ex.GetType().Name}: {ex.Message}");
+                    if (consecutiveFailures >= 3)
+                    {
+                        Log.LogWarning("[desc-fill] aborting after 3 consecutive failures");
+                        break;
+                    }
+                }
+
+                done++;
+                if (_server != null)
+                {
+                    await _server.SendEventAsync("desc_fill_progress", new { current = done, total, failed }).ConfigureAwait(false);
+                }
+            }
+        }
+        catch (OperationCanceledException)
+        {
+            Log.LogInformation("[desc-fill] cancelled (list changed)");
+            return;
+        }
+        catch (Exception ex)
+        {
+            Log.LogWarning($"[desc-fill] {ex.GetType().Name}: {ex.Message}");
+            failed++;
+        }
+        finally
+        {
+            lock (_descFillLock)
+            {
+                if (ReferenceEquals(_descFillCts, cts)) { _descFillCts = null; }
+            }
+        }
+
+        if (!ct.IsCancellationRequested && _server != null)
+        {
+            await _server.SendEventAsync("desc_fill_done", new { total, failed }).ConfigureAwait(false);
+        }
+    }
+
+    private object DescriptionsSnapshot()
+    {
+        DescContext ctx = BuildDescContext();
+        return (_cachedInvoices?.ToList() ?? []).Select(i =>
+        {
+            (string description, bool manual, bool pending) = DescribeInvoice(i, ctx);
+            return (object)new { ksefNumber = i.KsefNumber, description, manual, pending };
+        }).ToArray();
+    }
+
+    private object SetInvoiceDescription(string json)
+    {
+        using JsonDocument doc = JsonDocument.Parse(json);
+        string ksef = doc.RootElement.TryGetProperty("ksefNumber", out JsonElement k) ? k.GetString() ?? "" : "";
+        string text = doc.RootElement.TryGetProperty("description", out JsonElement d) ? (d.GetString() ?? "").Trim() : "";
+        if (string.IsNullOrWhiteSpace(ksef))
+        {
+            throw new InvalidOperationException("Brak numeru KSeF faktury.");
+        }
+
+        if (text.Length > 200)
+        {
+            throw new InvalidOperationException("Opis jest za długi (maks. 200 znaków).");
+        }
+
+        // An unreadable prefs file fails the save instead of overwriting the user's settings.
+        GuiPrefs existing = LoadPrefs(throwOnReadFailure: true);
+        Dictionary<string, string> map = new(existing.InvoiceDescriptions ?? [], StringComparer.Ordinal);
+        if (text.Length == 0) { map.Remove(ksef); } else { map[ksef] = text; }
+        SavePrefs(existing with { InvoiceDescriptions = map });
+        Log.LogInformation($"[desc] manual description {(text.Length == 0 ? "cleared" : "set")} for {ksef}");
+
+        InvoiceSummary? inv = _cachedInvoices?.FirstOrDefault(i => i.KsefNumber == ksef);
+        if (inv == null)
+        {
+            return new { ksefNumber = ksef, description = text, manual = text.Length > 0, pending = false };
+        }
+
+        (string description, bool manual, bool pending) = DescribeInvoice(inv, BuildDescContext());
+        return new { ksefNumber = ksef, description, manual, pending };
+    }
 
     private Task<string> GenerateSummaryAsync(DownloadSummaryParams sumParams, CancellationToken ct)
     {
@@ -2040,7 +2267,9 @@ public class GuiCommand : IWithConfigCommand
     {
         SearchParams requested = new(listParams.SubjectType, listParams.From, listParams.To, listParams.DateType);
         List<InvoiceSummary> filtered = await GetInvoicesForListAsync(requested, listParams.Currencies, ct).ConfigureAwait(false);
-        List<DescriptionRule> rules = LoadPrefs().DescriptionRules ?? [];
+        GuiPrefs listPrefs = LoadPrefs();
+        List<DescriptionRule> rules = listPrefs.DescriptionRules ?? [];
+        Dictionary<string, string> manualDescriptions = listPrefs.InvoiceDescriptions ?? [];
 
         Log.LogInformation($"[desc-list] profile '{ActiveProfile}', subject={requested.SubjectType}, from={requested.From}, to={requested.To ?? "–"}, dateType={requested.DateType}, invoices={filtered.Count}, rules={rules.Count}");
 
@@ -2050,6 +2279,7 @@ public class GuiCommand : IWithConfigCommand
         // Seller and description rules are decided from the search metadata; only rules on
         // additional info need the invoice XML (and thus KSeF requests).
         bool needsXml = DescriptionRules.NeedsXml(rules);
+        bool ignoreNeedsXml = DescriptionRules.NeedsXml(rules.Where(r => r.Ignore));
         int ignoredCount = 0;
         foreach (InvoiceSummary inv in filtered)
         {
@@ -2065,7 +2295,10 @@ public class GuiCommand : IWithConfigCommand
                 continue;
             }
 
-            if (needsXml)
+            // A manual description overrides the rules, so its XML is only needed for ignore rules.
+            bool hasManual = manualDescriptions.TryGetValue(inv.KsefNumber, out string? manualText)
+                             && !string.IsNullOrWhiteSpace(manualText);
+            if (needsXml && (!hasManual || ignoreNeedsXml))
             {
                 try
                 {
@@ -2086,6 +2319,11 @@ public class GuiCommand : IWithConfigCommand
             }
 
             (bool ignored, string label) = DescriptionRules.Evaluate(seller, additional, rules);
+            if (hasManual)
+            {
+                label = manualText!.Trim();
+            }
+
             if (ignored)
             {
                 ignoredCount++;
@@ -2183,9 +2421,21 @@ public class GuiCommand : IWithConfigCommand
             Log.LogWarning($"[desc-values] could not read the XML cache: {ex.Message}");
         }
 
-        Log.LogInformation($"[desc-values] sellers={sellers.Count}, additional-info keys={fields.Count}, cached XML read={fromCache}/{invoices.Count}");
+        // Descriptions already in use (rule labels + manual ones) — offered when typing a description.
+        GuiPrefs prefs = LoadPrefs();
+        List<string> labels = (prefs.DescriptionRules ?? [])
+            .Where(r => !r.Ignore)
+            .Select(r => r.Label?.Trim() ?? "")
+            .Concat((prefs.InvoiceDescriptions ?? []).Values.Select(v => v.Trim()))
+            .Where(l => l.Length > 0)
+            .Distinct(StringComparer.OrdinalIgnoreCase)
+            .OrderBy(l => l, StringComparer.CurrentCultureIgnoreCase)
+            .ToList();
+
+        Log.LogInformation($"[desc-values] sellers={sellers.Count}, additional-info keys={fields.Count}, cached XML read={fromCache}/{invoices.Count}, labels={labels.Count}");
         return new
         {
+            labels,
             sellers,
             fields = fields.ToDictionary(kv => kv.Key, kv => kv.Value.ToArray()),
             invoices = invoices.Count,
