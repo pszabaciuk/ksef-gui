@@ -35,6 +35,7 @@
 | 🌐 **GUI w przeglądarce** | Interfejs lokalny dostępny bez instalacji                                                 |
 | 📄 **Eksport PDF**        | Natywny renderer (QuestPDF) — bez Node.js, git ani zewnętrznych narzędzi                  |
 | 📊 **Podsumowanie CSV**   | Zestawienie faktur za wybrany miesiąc — gotowy plik CSV (UTF-8 BOM, separator `;`)        |
+| 🏷 **Opisy faktur**       | Reguły (sprzedawca / VIN / numer umowy → opis, ignorowanie) i lista „numer – opis” dla księgowej |
 | 📈 **Wykres przychodów / kosztów** | Słupki netto + VAT per waluta z przeliczeniem na PLN (kursy NBP) — widoczny przy liście faktur (opt-out) |
 | 🔄 **Auto-odświeżanie**   | Wyszukiwanie w tle co N minut; powiadomienia o nowych fakturach                           |
 | 🔔 **Powiadomienia**      | Powiadomienia OS, webhooki Slack / Teams oraz e-mail (SMTP) per profil                    |
@@ -231,6 +232,39 @@ Na końcu pliku dodawane są sumy brutto pogrupowane według waluty.
 **Nazwa pliku:** `summary-RRRR-MM.csv` w wybranym katalogu wyjściowym. Jeśli opcja **Oddziel katalogi po NIPie** jest włączona, plik trafia do podkatalogu z NIP-em — tak samo jak pobrane faktury.
 
 > Podsumowanie generowane jest z danych w lokalnym cache — nie wymaga dodatkowego połączenia z KSeF.
+
+### 🏷 Opisy faktur i lista dla księgowej _(zmiany w tym forku)_
+
+Przyciski **Reguły opisów** i **Lista opisów** w górnym pasku pozwalają przygotować co miesiąc listę „numer faktury – opis”, np. numer faktury i numer rejestracyjny samochodu ustalony po VIN-ie.
+
+**Reguły opisów.** Reguła mówi: _jeśli wskazane pole ma daną wartość, opisz fakturę tym tekstem_. Pole to:
+
+| Pole                    | Co porównuje                                                                                          |
+| ----------------------- | ----------------------------------------------------------------------------------------------------- |
+| `Sprzedawca`            | nazwa sprzedawcy                                                                                      |
+| klucz z „Dodatkowych informacji” | np. `VIN`, `Umowa`; puste pole = dowolny klucz                                               |
+| `Opis` (tylko ignorowanie) | opis nadany fakturze przez inne reguły                                                             |
+
+Przykład: pole `VIN`, wartość `XP7YGCEK1RB526094`, opis `WT191H`.
+
+- Wielkość liter i spacje na brzegach są pomijane. Przy kilku pasujących regułach opisu wygrywa pierwsza.
+- **Ignoruj** — faktura pasująca do takiej reguły nie trafia na listę. Ignorowanie ma pierwszeństwo przed opisem, niezależnie od kolejności.
+- Okno edytora podpowiada wartości: sprzedawców z wczytanych faktur oraz klucze i wartości „Dodatkowych informacji” z faktur, których XML jest już w lokalnym cache.
+- Reguły są zapisywane w `gui-prefs.json` i obowiązują dla wszystkich profili.
+
+**Lista opisów.** Używa tych samych filtrów co „Szukaj” (podmiot, zakres Od–Do, typ daty) oraz filtra walut. Jeśli wczytana lista pochodzi z takich samych filtrów, korzysta z niej; w przeciwnym razie sama odpytuje KSeF (lista w tabeli nie jest wtedy zmieniana). Wynik otwiera się w nowym oknie:
+
+```text
+- RL/35377/11/26 - LU329NE
+- FV/1/11/26 -
+```
+
+Faktura bez pasującej reguły dostaje pusty opis (`- numer - `), więc od razu widać, które nie zostały przypisane.
+
+- Reguły po sprzedawcy i po opisie nie wymagają pobierania XML. Tylko reguły po „Dodatkowych informacjach” pobierają XML-e faktur (z ponawianiem przy limitach KSeF). Postęp jest widoczny na pasku i na przycisku.
+- Jeśli nie uda się pobrać którejś faktury, operacja kończy się błędem zamiast cichego pustego opisu. Pobrane XML-e zostają w cache, więc ponowienie pobiera tylko resztę.
+
+**Inne zmiany w forku:** po odświeżeniu strony lista faktur jest od razu wczytywana z lokalnego cache (wcześniej tabela była pusta aż do kliknięcia „Szukaj”).
 
 ### 📈 Wykres przychodów / kosztów
 
@@ -479,6 +513,7 @@ Pola wyodrębniane z XML faktury KSeF (schemat FA(3)) i uwzględniane w generowa
 | 🌐 **Browser GUI**         | Local interface, no installation needed                                                     |
 | 📄 **PDF export**          | Native renderer (QuestPDF) — no Node.js, git, or external tools                             |
 | 📊 **Monthly CSV summary** | One-click invoice summary for a selected month — Excel-ready CSV (UTF-8 BOM, `;` separator) |
+| 🏷 **Invoice descriptions** | Rules (seller / VIN / contract no. → description, ignore) and an "invoice no. – description" list for the accountant |
 | 📈 **Income/cost chart**   | Net + VAT stacked bars by currency with NBP exchange rate conversion to PLN (opt-out)       |
 | 🔄 **Auto-refresh**        | Background search every N minutes; OS notifications for new invoices                        |
 | 🔔 **Notifications**       | OS desktop notifications, Slack / Teams webhooks, and e-mail (SMTP) per profile             |
@@ -675,6 +710,39 @@ A per-currency gross total is appended at the end of the file.
 **File name:** `summary-YYYY-MM.csv` in the configured output directory. If the **Separate directories by NIP** option is enabled, the file is placed in the NIP subdirectory — the same path as downloaded invoices.
 
 > The summary is generated from the local cache — no additional KSeF connection is required.
+
+### 🏷 Invoice descriptions and accountant list _(changes in this fork)_
+
+The **Reguły opisów** (description rules) and **Lista opisów** (description list) buttons in the top bar let you prepare a monthly "invoice number – description" list, e.g. the invoice number plus a car's registration plate resolved from its VIN.
+
+**Rules.** A rule says: _if the given field has this value, describe the invoice with this text_. The field is:
+
+| Field                    | What it compares                                                                                       |
+| ------------------------ | ------------------------------------------------------------------------------------------------------ |
+| `Sprzedawca`             | the seller's name                                                                                      |
+| a key from "additional info" | e.g. `VIN`, `Umowa`; an empty field = any key                                                       |
+| `Opis` (ignore rules only) | the description other rules assigned to the invoice                                                  |
+
+Example: field `VIN`, value `XP7YGCEK1RB526094`, description `WT191H`.
+
+- Case and surrounding whitespace are ignored. When several description rules match, the first wins.
+- **Ignoruj** (ignore) — an invoice matching such a rule is left off the list. Ignoring takes precedence over a description, regardless of rule order.
+- The editor suggests values: sellers from the loaded invoices, and additional-info keys/values from invoices whose XML is already in the local cache.
+- Rules are stored in `gui-prefs.json` and apply to all profiles.
+
+**Description list.** Uses the same filters as "Szukaj" (subject, From–To range, date type) plus the currency filter. If the loaded list came from the same filters it is reused; otherwise the app queries KSeF itself (the table's list is left untouched). The result opens in a new window:
+
+```text
+- RL/35377/11/26 - LU329NE
+- FV/1/11/26 -
+```
+
+An invoice with no matching rule gets an empty description (`- number - `), so unassigned ones stand out.
+
+- Seller and description rules need no XML downloads. Only rules on additional info fetch the invoice XMLs (retrying on KSeF rate limits). Progress shows on the bar and on the button.
+- If an invoice cannot be fetched the run fails with an error instead of silently leaving its description empty. Fetched XMLs stay cached, so a retry only downloads the rest.
+
+**Other fork changes:** after a page refresh the invoice list is loaded from the local cache right away (previously the table stayed empty until "Szukaj").
 
 ### 📈 Income / cost chart
 
