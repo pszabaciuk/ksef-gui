@@ -1,5 +1,3 @@
-using KSeFCli;
-
 using Xunit;
 
 namespace KSeFCli.Tests;
